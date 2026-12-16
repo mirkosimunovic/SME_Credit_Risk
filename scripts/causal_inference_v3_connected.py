@@ -11,6 +11,7 @@ Artifacts use the v3_connected suffix and do not overwrite v3 outputs.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -321,9 +322,15 @@ def tune_nuisance_lgbm(X: pd.DataFrame, y: pd.Series) -> dict:
 
 
 def create_lgbm_regressor(**kwargs) -> SklearnRegressionModel:
-    params = dict(LGBM_KW)
-    if _TUNED_NUISANCE:
-        params.update(_TUNED_NUISANCE)
+    params = dict(
+        n_estimators=40,
+        max_depth=4,
+        num_leaves=15,
+        learning_rate=0.05,
+        verbosity=-1,
+        n_jobs=1,
+        random_state=RANDOM_STATE,
+    )
     params.update(kwargs)
     params.pop("random_state", None)
     return SklearnRegressionModel(LGBMRegressor(**params, random_state=RANDOM_STATE))
@@ -529,7 +536,18 @@ def json_safe(obj):
     return str(obj)
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--phase1-only",
+        action="store_true",
+        help="Run only Phase 1 (GCM falsification); skip nuisance tuning, DML, and refutation.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     os.chdir(PROJECT_ROOT)
     print("=" * 78)
     print("Causal validation v3 connected — GCM falsification, LinearDML, refutation suite")
@@ -547,8 +565,11 @@ def main() -> int:
 
     df = analysis_frame(df_raw, dag_cols)
     check_complete_case_representativeness(df_raw, df, dag_cols, TARGET)
-    nuisance_x = df[confounders + [TREATMENT_TERM, TREATMENT_GUAR]]
-    tune_nuisance_lgbm(nuisance_x, df[TARGET])
+    if args.phase1_only:
+        print("\n--phase1-only: skipping nuisance tuning, Phase 2, and Phase 3.")
+    else:
+        nuisance_x = df[confounders + [TREATMENT_TERM, TREATMENT_GUAR]]
+        tune_nuisance_lgbm(nuisance_x, df[TARGET])
 
     # ------------------------------------------------------------------
     # Phase 1 — GCM graph falsification (10k stratified sample)
@@ -593,39 +614,44 @@ def main() -> int:
     print(f"  Graph falsified   (alpha={ALPHA}):   {stats['falsified']}")
     print(f"  Suggested pruned edges: {suggestions.get('pruned_edges') or 'none'}")
 
-    # ------------------------------------------------------------------
-    # Phase 2 — DML on the full complete-case training table
-    # ------------------------------------------------------------------
-    print("\n" + "=" * 78)
-    print("PHASE 2  Double Machine Learning (LinearDML) on full training complete cases")
-    print("=" * 78)
-    print(
-        "  Identification note: Guarantee_Ratio is a downstream mediator of Term_Years "
-        "(maturity-linked guarantee caps). Model A omits it from the backdoor set to "
-        "recover the Total Causal Effect of a term-extension policy. Confounders are "
-        "also passed as effect_modifiers so LinearDML estimates HTE (CATE), not a "
-        "constant ATE."
-    )
+    phase2_dml = None
+    phase3_refutation = None
+    if not args.phase1_only:
+        # ------------------------------------------------------------------
+        # Phase 2 — DML on the full complete-case training table
+        # ------------------------------------------------------------------
+        print("\n" + "=" * 78)
+        print("PHASE 2  Double Machine Learning (LinearDML) on full training complete cases")
+        print("=" * 78)
+        print(
+            "  Identification note: Guarantee_Ratio is a downstream mediator of Term_Years "
+            "(maturity-linked guarantee caps). Model A omits it from the backdoor set to "
+            "recover the Total Causal Effect of a term-extension policy. Confounders are "
+            "also passed as effect_modifiers so LinearDML estimates HTE (CATE), not a "
+            "constant ATE."
+        )
 
-    model_a = estimate_dml(
-        df,
-        treatment=TREATMENT_TERM,
-        common_causes=confounders,
-    )
+        model_a = estimate_dml(
+            df,
+            treatment=TREATMENT_TERM,
+            common_causes=confounders,
+        )
 
-    # ------------------------------------------------------------------
-    # Phase 3 — refutation suite
-    # ------------------------------------------------------------------
-    print("\n" + "=" * 78)
-    print("PHASE 3  Refutation suite (Term_Years total-effect model)")
-    print("=" * 78)
-    print("  random_common_cause     -> estimate should stay similar")
-    print("  placebo_treatment        -> estimate should collapse toward 0")
-    print("  data_subset              -> estimate should stay similar")
-    print("  add_unobserved_common_cause -> sensitivity band")
+        # ------------------------------------------------------------------
+        # Phase 3 — refutation suite
+        # ------------------------------------------------------------------
+        print("\n" + "=" * 78)
+        print("PHASE 3  Refutation suite (Term_Years total-effect model)")
+        print("=" * 78)
+        print("  random_common_cause     -> estimate should stay similar")
+        print("  placebo_treatment        -> estimate should collapse toward 0")
+        print("  data_subset              -> estimate should stay similar")
+        print("  add_unobserved_common_cause -> sensitivity band")
 
-    print("\n  Model A (Term_Years):")
-    refute_a = refute_bundle(model_a["_model"], model_a["_estimand"], model_a["_estimate"])
+        print("\n  Model A (Term_Years):")
+        refute_a = refute_bundle(model_a["_model"], model_a["_estimand"], model_a["_estimate"])
+        phase2_dml = {"term_years": json_safe(model_a)}
+        phase3_refutation = {"term_years": refute_a}
 
     report = {
         "target": TARGET,
@@ -641,12 +667,8 @@ def main() -> int:
             "suggestions": suggestions,
             "dag_edges": [f"{a} -> {b}" for a, b in graph.edges()],
         },
-        "phase2_dml": {
-            "term_years": json_safe(model_a),
-        },
-        "phase3_refutation": {
-            "term_years": refute_a,
-        },
+        "phase2_dml": phase2_dml,
+        "phase3_refutation": phase3_refutation,
     }
     out_path = RESULTS_DIR / f"causal_stability_report_{OUTPUT_SUFFIX}.json"
     with open(out_path, "w", encoding="utf-8") as fh:
