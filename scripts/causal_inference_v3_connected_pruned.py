@@ -282,6 +282,135 @@ def build_scientific_dag(confounders: list[str]) -> nx.DiGraph:
     return g
 
 
+DAG_TITLE = "Causal DAG (Connected + Pruned: 9 Nodes, 22 Edges | GCM p = 0.00)"
+DAG_POS = {
+    "UrbanRural": (0.0, 1.0),
+    "NAICS_Sector_Points": (0.0, 0.35),
+    "NoEmp": (0.0, -0.35),
+    "NewExist_Clean": (0.0, -1.0),
+    "State_Points": (0.0, -1.65),
+    "Log_GrAppv": (1.4, 0.0),
+    TREATMENT_TERM: (2.8, 0.0),
+    TREATMENT_GUAR: (3.9, 0.95),
+    TARGET: (5.0, 0.0),
+}
+DAG_LABELS = {
+    TREATMENT_TERM: "Term_Years\n(Treatment)",
+    TREATMENT_GUAR: "Guarantee_Ratio\n(Mediator)",
+    TARGET: "MIS_Status\n(Outcome: Default)",
+}
+DAG_PRIMARY_EDGES = {
+    (TREATMENT_TERM, TARGET),
+    (TREATMENT_TERM, TREATMENT_GUAR),
+    (TREATMENT_GUAR, TARGET),
+}
+DAG_INTER_EDGES = {
+    ("NoEmp", "Log_GrAppv"),
+    ("NAICS_Sector_Points", "Log_GrAppv"),
+    ("NewExist_Clean", "Log_GrAppv"),
+    ("UrbanRural", "NAICS_Sector_Points"),
+}
+# Positive rad bends an edge to the right of its direction of travel.
+DAG_EDGE_RAD = {
+    ("Log_GrAppv", TARGET): 0.3,
+    ("NAICS_Sector_Points", TREATMENT_TERM): -0.12,
+    ("NoEmp", TREATMENT_TERM): 0.12,
+    ("NoEmp", TREATMENT_GUAR): -0.15,
+    ("State_Points", TREATMENT_GUAR): 0.32,
+}
+
+
+def plot_causal_dag(g: nx.DiGraph, png_path: Path, pdf_path: Path) -> None:
+    """Layered left-to-right rendering of the causal DAG (PNG at 300 DPI + PDF)."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import FancyArrowPatch, FancyBboxPatch, Patch
+
+    missing = [n for n in g.nodes if n not in DAG_POS]
+    if missing:
+        raise KeyError(f"No plot position defined for DAG nodes: {missing}")
+
+    role_style = {
+        "treatment": dict(face="#2b7bba", text="white", weight="bold"),
+        "mediator": dict(face="#e69f00", text="#1a1a1a", weight="bold"),
+        "outcome": dict(face="#c0392b", text="white", weight="bold"),
+        "covariate": dict(face="#e8eef5", text="#1a1a1a", weight="normal"),
+    }
+    roles = {TREATMENT_TERM: "treatment", TREATMENT_GUAR: "mediator", TARGET: "outcome"}
+
+    fig, ax = plt.subplots(figsize=(14, 7.5))
+    ax.set_xlim(-0.75, 5.75)
+    ax.set_ylim(-2.05, 1.4)
+    ax.axis("off")
+
+    texts = {}
+    for node in g.nodes:
+        style = role_style[roles.get(node, "covariate")]
+        x, y = DAG_POS[node]
+        texts[node] = ax.text(
+            x, y, DAG_LABELS.get(node, node),
+            ha="center", va="center", fontsize=10.5,
+            color=style["text"], fontweight=style["weight"], zorder=4,
+        )
+
+    # Size each rounded box from the rendered text extent, in data coordinates,
+    # so arrow clipping stays correct at any output DPI.
+    renderer = fig.canvas.get_renderer()
+    to_data = ax.transData.inverted()
+    pad_x, pad_y = 0.09, 0.07
+    boxes = {}
+    for node, text in texts.items():
+        (x0, y0), (x1, y1) = to_data.transform(text.get_window_extent(renderer).get_points())
+        style = role_style[roles.get(node, "covariate")]
+        box = FancyBboxPatch(
+            (x0 - pad_x, y0 - pad_y),
+            (x1 - x0) + 2 * pad_x,
+            (y1 - y0) + 2 * pad_y,
+            boxstyle="round,pad=0,rounding_size=0.06",
+            facecolor=style["face"], edgecolor="#1a1a1a", linewidth=1.5, zorder=3,
+        )
+        ax.add_patch(box)
+        boxes[node] = box
+
+    for u, v in g.edges:
+        if (u, v) in DAG_PRIMARY_EDGES:
+            kw = dict(color="#1a1a1a", linewidth=2.4, alpha=1.0, linestyle="solid", zorder=2.5)
+        elif (u, v) in DAG_INTER_EDGES:
+            kw = dict(color="#2b7bba", linewidth=1.4, alpha=0.85, linestyle="--", zorder=2)
+        else:
+            kw = dict(color="#8c96a5", linewidth=1.0, alpha=0.55, linestyle="solid", zorder=1)
+        ax.add_patch(
+            FancyArrowPatch(
+                DAG_POS[u], DAG_POS[v],
+                patchA=boxes[u], patchB=boxes[v],
+                shrinkA=2, shrinkB=2,
+                arrowstyle="-|>", mutation_scale=16,
+                connectionstyle=f"arc3,rad={DAG_EDGE_RAD.get((u, v), 0.0)}",
+                **kw,
+            )
+        )
+
+    legend_handles = [
+        Patch(facecolor="#2b7bba", edgecolor="#1a1a1a", linewidth=1.5, label="Treatment"),
+        Patch(facecolor="#e69f00", edgecolor="#1a1a1a", linewidth=1.5, label="Mediator"),
+        Patch(facecolor="#c0392b", edgecolor="#1a1a1a", linewidth=1.5, label="Outcome"),
+        Patch(facecolor="#e8eef5", edgecolor="#1a1a1a", linewidth=1.5, label="Observed covariate"),
+        Line2D([], [], color="#1a1a1a", linewidth=2.4, label="Causal / mediation path"),
+        Line2D([], [], color="#2b7bba", linewidth=1.4, linestyle="--", alpha=0.85,
+               label="Inter-confounder edge"),
+        Line2D([], [], color="#8c96a5", linewidth=1.0, alpha=0.55,
+               label="Confounder → treatment / mediator / outcome"),
+    ]
+    ax.legend(
+        handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.0),
+        ncol=4, frameon=False, fontsize=10, handlelength=2.6, columnspacing=1.8,
+    )
+    ax.set_title(DAG_TITLE, fontsize=14, fontweight="bold", pad=12)
+
+    fig.savefig(png_path, dpi=300, bbox_inches="tight")
+    fig.savefig(pdf_path, bbox_inches="tight")
+    plt.close(fig)
+
+
 def graph_to_gml(graph: nx.DiGraph) -> str:
     return "\n".join(nx.generate_gml(graph))
 
@@ -596,6 +725,10 @@ def main(argv: list[str] | None = None) -> int:
         f"  GCM sample n={len(gcm_df):,}  default rate={float(gcm_df[TARGET].mean()):.4f}"
     )
     graph = build_scientific_dag(confounders)
+    dag_png = FIGURES_DIR / f"causal_dag_{OUTPUT_SUFFIX}.png"
+    dag_pdf = FIGURES_DIR / f"causal_dag_{OUTPUT_SUFFIX}.pdf"
+    plot_causal_dag(graph, dag_png, dag_pdf)
+    print(f"  Wrote {dag_png.relative_to(PROJECT_ROOT)} and {dag_pdf.relative_to(PROJECT_ROOT)}")
 
     hist_path = FIGURES_DIR / f"gcm_falsify_histogram_{OUTPUT_SUFFIX}.png"
     print(
