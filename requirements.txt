@@ -10,5 +10,5 @@ scikit-learn
 statsmodels
 joblib
 matplotlib
-pandas
+pandas>=2.2,<2.4
 numpy
