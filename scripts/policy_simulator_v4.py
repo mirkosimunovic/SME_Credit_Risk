@@ -11,6 +11,11 @@ Intervention: extend Term_Years by 5 for baseline-rejected OOT loans
 Changes from v3:
   - The calibrated champion is scored against the OOT outcomes (AUC, Brier,
     reliability), and the baseline book is also valued with those outcomes.
+  - The champion's probabilities are corrected on OOT before any policy uses
+    them, because as trained they understate the default rate of risky loans.
+    The correction is cross-fitted: each loan is corrected with a map fitted
+    on the other loans, so its own outcome never sets its own probability.
+  - The naive policy's approvals are also valued at the causal probabilities.
   - The uplift bootstrap redraws the LinearDML CATE coefficients in every
     replicate as well as resampling loans. The champion is held fixed.
   - The extension is applied only where the CATE can be evaluated and the
@@ -40,8 +45,9 @@ from catboost import CatBoostClassifier
 from dowhy import CausalModel
 from fknni import FastKNNImputer
 from lightgbm import LGBMRegressor
+from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import RandomizedSearchCV, train_test_split
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, train_test_split
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -64,6 +70,9 @@ RANDOM_STATE = 42
 # covering this share of the terms the DML was fitted on. Beyond it, the
 # linear effect of term is extrapolated to terms the model never saw.
 TERM_SUPPORT_QUANTILE = 0.99
+# Number of random parts the OOT loans are split into for the probability
+# correction. Each part is corrected with a map fitted on the other parts.
+RECALIBRATION_FOLDS = 2
 
 # Xu, Kou, & Ergu (2025) / Stein (2005) NPV parameters
 NET_INTEREST_MARGIN = 0.02
@@ -427,8 +436,40 @@ def realized_value_npv(defaulted, principal, term_years, guarantee_ratio, **npv_
     return np.where(np.asarray(defaulted) == 1, -npv_default_loss, npv_performing)
 
 
+def fit_recalibration(y: np.ndarray, p: np.ndarray) -> tuple[np.ndarray, list[IsotonicRegression]]:
+    """Cross-fitted isotonic correction of the champion's probabilities on OOT.
+
+    The OOT loans are split at random into RECALIBRATION_FOLDS parts, stratified
+    by outcome. For each part, a monotone map from the champion's probability
+    to the observed default rate is fitted on the loans outside that part.
+    Returns (part index of every loan, the map to use for each part).
+    """
+    fold_of = np.empty(len(p), dtype=int)
+    maps: list[IsotonicRegression] = []
+    splitter = StratifiedKFold(
+        n_splits=RECALIBRATION_FOLDS, shuffle=True, random_state=RANDOM_STATE
+    )
+    for k, (fit_rows, apply_rows) in enumerate(splitter.split(p.reshape(-1, 1), y)):
+        iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
+        iso.fit(p[fit_rows], y[fit_rows])
+        maps.append(iso)
+        fold_of[apply_rows] = k
+    return fold_of, maps
+
+
+def apply_recalibration(
+    p: np.ndarray, fold_of: np.ndarray, maps: list[IsotonicRegression]
+) -> np.ndarray:
+    """Correct champion probabilities, each loan with the map of its own part."""
+    out = np.empty(len(p), dtype=float)
+    for k, iso in enumerate(maps):
+        rows = fold_of == k
+        out[rows] = iso.predict(p[rows])
+    return clip_p(out)
+
+
 def calibration_report(y, p, n_bins: int = 10) -> dict:
-    """How well the calibrated champion's probabilities match the OOT outcomes."""
+    """How well a set of probabilities matches the OOT outcomes."""
     y = np.asarray(y, dtype=float)
     p = np.asarray(p, dtype=float)
 
@@ -671,9 +712,10 @@ def bootstrap_uplift(
     resamples the OOT loans with replacement. v3 resampled loans only, which
     treated the estimated CATE as known.
 
-    The champion's probabilities are held fixed: refitting it per replicate is
-    too slow, so its estimation error is not in this interval. `phi` holds the
-    CATE features of the intervened loans, in their row order.
+    The champion's probabilities and their OOT correction are held fixed:
+    refitting the champion per replicate is too slow, so their estimation error
+    is not in this interval. `p_base` is the corrected probability. `phi` holds
+    the CATE features of the intervened loans, in their row order.
     """
     rng = np.random.default_rng(RANDOM_STATE)
     m = len(p_base)
@@ -694,7 +736,7 @@ def bootstrap_uplift(
     return {
         "n_iterations": int(n),
         "uncertainty_included": ["OOT loan resampling", "LinearDML CATE coefficients"],
-        "held_fixed": "calibrated champion probabilities",
+        "held_fixed": "champion probabilities and their OOT correction",
         "mean": float(stats.mean()),
         "ci95_low": float(lo),
         "ci95_high": float(hi),
@@ -741,7 +783,10 @@ def main() -> int:
 
     print(f"\n[3] Baseline {champion_name} probabilities on OOT")
     X_oot_p = transform_for_champion(X_oot, imputer, scaler, champ_meta)
-    p_base = clip_p(champion.predict_proba(X_oot_p)[:, 1])
+    p_model = clip_p(champion.predict_proba(X_oot_p)[:, 1])
+    # Every policy below uses the corrected probability, not the champion's own.
+    fold_of, recal_maps = fit_recalibration(y_oot, p_model)
+    p_base = apply_recalibration(p_model, fold_of, recal_maps)
     principal = principal_amount(X_oot)
     term0 = term_years(X_oot)
     guar = guarantee_ratio(X_oot)
@@ -752,24 +797,29 @@ def main() -> int:
         f"Baseline_Portfolio_Value={baseline_value:,.0f}"
     )
 
-    print("\n[3b] Calibrated champion against the observed OOT outcomes")
+    print(
+        "\n[3b] Champion probabilities against the observed OOT outcomes, "
+        f"before and after the {RECALIBRATION_FOLDS}-part cross-fitted correction"
+    )
+    calibration_before = calibration_report(y_oot, p_model)
     calibration = calibration_report(y_oot, p_base)
     realized = realized_value_npv(y_oot, principal, term0, guar)
     baseline_realized = float(realized[appr_base].sum())
     rejected_realized = float(realized[~appr_base].sum())
-    print(
-        f"  AUC={calibration['auc_roc']:.4f}  Brier={calibration['brier']:.4f}  "
-        f"ECE={calibration['expected_calibration_error']:.4f}  "
-        f"mean predicted={calibration['mean_predicted']:.4f}  "
-        f"observed default rate={calibration['observed_default_rate']:.4f}"
-    )
-    for label in ("approved", "rejected"):
-        grp = calibration[label]
-        if grp["n"]:
-            print(
-                f"  {label}: n={grp['n']:,}  mean predicted={grp['mean_predicted']:.4f}  "
-                f"observed default rate={grp['observed_default_rate']:.4f}"
-            )
+    for stage, rep in (("as trained", calibration_before), ("corrected", calibration)):
+        print(
+            f"  {stage}: AUC={rep['auc_roc']:.4f}  Brier={rep['brier']:.4f}  "
+            f"ECE={rep['expected_calibration_error']:.4f}  "
+            f"mean predicted={rep['mean_predicted']:.4f}  "
+            f"observed default rate={rep['observed_default_rate']:.4f}"
+        )
+        for label in ("approved", "rejected"):
+            grp = rep[label]
+            if grp["n"]:
+                print(
+                    f"    {label}: n={grp['n']:,}  mean predicted={grp['mean_predicted']:.4f}  "
+                    f"observed default rate={grp['observed_default_rate']:.4f}"
+                )
     print(
         f"  Baseline book valued with observed outcomes={baseline_realized:,.0f}  "
         f"(expected {baseline_value:,.0f})"
@@ -807,7 +857,10 @@ def main() -> int:
     term_naive = term0.copy()
     term_naive[intervened] = term0[intervened] + TERM_DELTA
     X_oot_naive_p = transform_for_champion(X_oot_naive, imputer, scaler, champ_meta)
-    p_naive = clip_p(champion.predict_proba(X_oot_naive_p)[:, 1])
+    # The re-scored probability goes through the same correction as the baseline.
+    p_naive = apply_recalibration(
+        clip_p(champion.predict_proba(X_oot_naive_p)[:, 1]), fold_of, recal_maps
+    )
     appr_naive, ev_naive = portfolio_from_proba(p_naive, principal, term_naive, guar)
     naive_value = float(ev_naive.sum())
     print(
@@ -850,6 +903,14 @@ def main() -> int:
         f"  Approved={int(appr_causal.sum()):,}  "
         f"Causal_Portfolio_Value={causal_value:,.0f}  "
         f"delta={causal_value - baseline_value:,.0f}"
+    )
+    # What the naive policy's approvals are worth if the causal probabilities hold.
+    naive_value_at_causal = float(
+        expected_value_npv(p_causal, principal, term_causal, guar)[appr_naive].sum()
+    )
+    print(
+        f"  Naive approvals valued at the causal probabilities={naive_value_at_causal:,.0f}  "
+        f"delta={naive_value_at_causal - baseline_value:,.0f}"
     )
 
     print("\n[6b] Confounded danger zone — naive approve, causal deny")
@@ -973,12 +1034,26 @@ def main() -> int:
         "n_approved_causal": int(appr_causal.sum()),
         "linear_dml_ate": float(estimate.value),
         "mean_cate_extended": cate_diagnostics["mean"] if cate_diagnostics else None,
-        "oot_calibration": calibration,
+        "probability_correction": {
+            "method": "isotonic regression of the OOT outcome on the champion's probability",
+            "n_parts": RECALIBRATION_FOLDS,
+            "split": "random, stratified by outcome",
+            "seed": RANDOM_STATE,
+            "applied_to": "baseline and naive re-scored probabilities",
+            "note": (
+                "Each loan is corrected with a map fitted on the other parts, so its own "
+                "outcome is not used. The correction does use OOT outcomes of other loans."
+            ),
+        },
+        "oot_calibration_before_correction": calibration_before,
+        "oot_calibration_after_correction": calibration,
         "Baseline_Portfolio_Value": baseline_value,
         "Baseline_Portfolio_Value_observed_outcomes": baseline_realized,
         "Rejected_Loans_Value_observed_outcomes_if_approved": rejected_realized,
         "Naive_Portfolio_Value": naive_value,
         "Naive_delta_from_baseline": naive_value - baseline_value,
+        "Naive_Portfolio_Value_at_causal_probabilities": naive_value_at_causal,
+        "Naive_delta_from_baseline_at_causal_probabilities": naive_value_at_causal - baseline_value,
         "Causal_Portfolio_Value": causal_value,
         "Causal_delta_from_baseline": causal_value - baseline_value,
         "n_dangerous_naive_approvals": n_dangerous,
@@ -988,8 +1063,10 @@ def main() -> int:
         "npv_economic_value_loss_avoided_by_rejecting": npv_loss_avoided,
         "causal_uplift_bootstrap": boot,
         "note": (
-            f"Naive ML re-scores Term_Years+{TERM_DELTA:g} through the calibrated {champion_name} champion. "
-            "Causal adds the LinearDML CATE (Delta-P) to the baseline probabilities. "
+            "All probabilities are the champion's, corrected on OOT (see probability_correction). "
+            f"Naive ML re-scores Term_Years+{TERM_DELTA:g} through the calibrated {champion_name} champion "
+            "and applies the same correction. "
+            "Causal adds the LinearDML CATE (Delta-P) to the corrected baseline probabilities. "
             "The CATE is linear in term, so the extension counts as "
             f"{TERM_DELTA:g} times the per-year effect whatever the starting term. "
             "Naive and causal portfolio values are expected values; only the baseline "
