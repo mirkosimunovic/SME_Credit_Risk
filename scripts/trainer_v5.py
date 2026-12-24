@@ -170,9 +170,6 @@ class CloneSafeCatBoostClassifier(CatBoostClassifier):
         return super().fit(X, y, **kwargs)
 
 
-CloneSafeCatBoostClassifier.__module__ = "trainer_v5"
-
-
 XGB_SEARCH = {
     "n_estimators": [150, 300, 500],
     "max_depth": [4, 6, 8],
@@ -535,6 +532,24 @@ class StackedFastKNNImputer:
         if self.reference_ is None:
             raise RuntimeError("StackedFastKNNImputer has no training reference.")
         return impute_from_reference(self.reference_, X_enc, self.knn_scale_stats_)
+
+
+def _register_pickle_module() -> None:
+    """Make joblib pickle these classes as trainer_v5, even when this file is __main__.
+
+    `python scripts/trainer_v5.py` defines the classes on __main__. Pickle then
+    looks up trainer_v5.CloneSafeCatBoostClassifier, imports that module again,
+    and finds a different class object. Pointing sys.modules['trainer_v5'] at
+    this running module keeps the class identity pickle checks.
+    """
+    this = sys.modules[__name__]
+    sys.modules["trainer_v5"] = this
+    sys.modules["scripts.trainer_v5"] = this
+    CloneSafeCatBoostClassifier.__module__ = "trainer_v5"
+    StackedFastKNNImputer.__module__ = "trainer_v5"
+
+
+_register_pickle_module()
 
 
 def impute_and_scale(
