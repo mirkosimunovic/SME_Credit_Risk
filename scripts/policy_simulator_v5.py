@@ -17,6 +17,11 @@ Changes from v4:
     unsecured share shrinks, and any change in default probability.
   - Approval_Year is dropped before the champion scores a loan. RevLine_Flag
     is encoded from RevLineCr for the causal step only.
+  - LinearDML uses the same UrbanRural rule as causal_inference_v5.py:
+    code 0 on a loan approved before 2000 is missing. The champion still
+    scores the recorded UrbanRural value.
+  - LinearDML identifies the guarantee effect on the same scientific DAG
+    tested by causal_inference_v5.py.
   - The same OOT probability correction, cross-fitted in 2 parts, is kept.
   - The uplift bootstrap redraws the LinearDML CATE coefficients and resamples
     loans. It is reported at each horizon.
@@ -43,6 +48,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier
+from causal_inference_v5 import build_scientific_dag, graph_to_gml, require_adjustment_set
 from dowhy import CausalModel
 from fknni import FastKNNImputer
 from lightgbm import LGBMRegressor
@@ -94,6 +100,8 @@ CONFOUNDERS = [
     LOWDOC,
     YEAR,
 ]
+
+URBAN_RECORDED_FROM = 2000
 
 LGBM_KW = dict(
     n_estimators=100,
@@ -549,20 +557,6 @@ def guarantee_for_policy(guar0: np.ndarray, guar_raised: np.ndarray, intervened:
 # ---------------------------------------------------------------------------
 # LinearDML (causal_inference_v5.py) — fit only, no GCM
 # ---------------------------------------------------------------------------
-def graph_to_gml(graph: nx.DiGraph) -> str:
-    return "\n".join(nx.generate_gml(graph))
-
-
-def identification_graph(treatment: str, common_causes: list[str]) -> nx.DiGraph:
-    g = nx.DiGraph()
-    g.add_nodes_from(common_causes + [treatment, TARGET])
-    for x in common_causes:
-        g.add_edge(x, treatment)
-        g.add_edge(x, TARGET)
-    g.add_edge(treatment, TARGET)
-    return g
-
-
 def lgbm_regressor() -> LGBMRegressor:
     params = dict(LGBM_KW)
     if _TUNED_NUISANCE:
@@ -599,13 +593,27 @@ def tune_nuisance_lgbm(X: pd.DataFrame, y: pd.Series) -> dict:
     return _TUNED_NUISANCE
 
 
+def mask_unrecorded_urban_rural(df: pd.DataFrame) -> pd.DataFrame:
+    """Same rule as causal_inference_v5.py: pre-2000 UrbanRural code 0 is missing."""
+    out = df.copy()
+    year = pd.to_numeric(out[YEAR], errors="coerce")
+    urban = pd.to_numeric(out["UrbanRural"], errors="coerce")
+    unrecorded = (year < URBAN_RECORDED_FROM) & (urban == 0)
+    out.loc[unrecorded, "UrbanRural"] = np.nan
+    print(
+        f"  UrbanRural set to missing: {int(unrecorded.sum()):,} training loans "
+        f"approved before {URBAN_RECORDED_FROM} with code 0"
+    )
+    return out
+
+
 def complete_case_train(X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
     confounders = [c for c in CONFOUNDERS if c in X.columns]
     missing = [c for c in CONFOUNDERS if c not in X.columns]
     if missing:
         raise KeyError(f"Required confounders missing from X_train_v5: {missing}")
     cols = confounders + [TREATMENT, TARGET]
-    df = X.copy()
+    df = mask_unrecorded_urban_rural(X)
     df[TARGET] = np.asarray(y, dtype=int)
     out = df[cols].apply(pd.to_numeric, errors="coerce").dropna().reset_index(drop=True)
     print(f"  Complete-case train for LinearDML: {len(out):,} / {len(X):,}")
@@ -619,7 +627,12 @@ def fit_linear_dml(df: pd.DataFrame):
     confounders = [c for c in CONFOUNDERS if c in df.columns]
     common_causes = confounders
     tune_nuisance_lgbm(df[common_causes + [TREATMENT]], df[TARGET])
-    gml = graph_to_gml(identification_graph(TREATMENT, common_causes))
+    graph = build_scientific_dag(common_causes)
+    print(
+        f"  Identification graph: scientific DAG, "
+        f"{graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges"
+    )
+    gml = graph_to_gml(graph)
     model = CausalModel(
         data=df,
         treatment=TREATMENT,
@@ -628,6 +641,8 @@ def fit_linear_dml(df: pd.DataFrame):
         effect_modifiers=confounders,
     )
     estimand = model.identify_effect(proceed_when_unidentifiable=True)
+    common_causes = require_adjustment_set(estimand, common_causes)
+    confounders = list(common_causes)
     print("  Fitting LinearDML (Guarantee_Ratio; no GCM) ...")
     estimate = model.estimate_effect(
         estimand,
@@ -1047,6 +1062,11 @@ def main() -> int:
         "treatment_scale": "continuous Guarantee_Ratio in [0, 1]",
         "adjustment_set": CONFOUNDERS,
         "approval_year_in_adjustment_set": True,
+        "identification_graph": "scientific DAG tested by causal_inference_v5.py",
+        "urban_rural_rule": (
+            "LinearDML training drops UrbanRural code 0 on loans approved before 2000; "
+            "the champion scores the recorded UrbanRural value"
+        ),
         "guarantee_increase": GUARANTEE_DELTA,
         "guarantee_cap": GUARANTEE_CAP,
         "approval_threshold": APPROVE_CUT,

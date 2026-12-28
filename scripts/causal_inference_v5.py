@@ -12,13 +12,20 @@ Changes from causal_inference_v4.py:
     guarantee mix and the default rate changed over the sample period.
   - The adjustment set adds RevLine_Flag, LowDoc_Binary and Approval_Year to
     the six v4 confounders.
-  - The DAG is specified from program rules before any test, so Phase 1 uses
-    one stratified sample. There are no earlier test results to confirm.
+  - UrbanRural code 0 on a loan approved before 2000 means the field was not
+    recorded. Those values are set to missing and the loan leaves the causal
+    complete cases. Code 0 from 2000 onward is kept.
+  - The DAG was revised after the first v5 test was rejected. Phase 1 therefore
+    draws a new stratified sample (seed 2026). The adjustment set is unchanged.
+  - Phase 2 identifies the guarantee effect on that same scientific DAG.
+    Phase 3 refutes the Phase 2 model, so the estimate and the refuters use
+    the tested graph. The script stops if DoWhy returns an adjustment set
+    other than the nine variables that point to the guarantee and to default.
   - The unobserved-confounder strength is scaled to the guarantee's own SD.
 
 Phase 1 falsifies the DAG with DoWhy's GCM permutation test. Phase 2 fits
-LinearDML with the adjustment variables as effect modifiers. Phase 3 runs the
-four refuters.
+LinearDML on that DAG, with the adjustment variables as effect modifiers.
+Phase 3 runs the four refuters on the Phase 2 model.
 
 Artifacts use the v5 suffix and do not overwrite earlier outputs.
 """
@@ -82,7 +89,10 @@ N_PERMUTATIONS = 100
 ALPHA = 0.05
 RANDOM_STATE = 42
 OUTPUT_SUFFIX = "v5"
-GCM_SEED = 42
+# The first v5 graph was tested on seed 42 and rejected. This revised graph
+# is confirmed on a different stratified sample.
+GCM_SEED = 2026
+URBAN_RECORDED_FROM = 2000
 
 # add_unobserved_common_cause: per standard deviation of the simulated
 # confounder, treatment and outcome each move by this share of their own SD.
@@ -124,6 +134,25 @@ def encode_revolving(series: pd.Series) -> pd.Series:
     return out
 
 
+def mask_unrecorded_urban_rural(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Treat pre-2000 UrbanRural code 0 as unrecorded.
+
+    Before 2000 the field is almost always 0, and 0 means undefined. From 2000
+    the field is populated, so a remaining 0 is kept.
+    """
+    out = df.copy()
+    year = pd.to_numeric(out[YEAR], errors="coerce")
+    urban = pd.to_numeric(out["UrbanRural"], errors="coerce")
+    unrecorded = (year < URBAN_RECORDED_FROM) & (urban == 0)
+    n_unrecorded = int(unrecorded.sum())
+    out.loc[unrecorded, "UrbanRural"] = np.nan
+    print(
+        f"  UrbanRural set to missing: {n_unrecorded:,} loans approved before "
+        f"{URBAN_RECORDED_FROM} with code 0"
+    )
+    return out, n_unrecorded
+
+
 def load_train() -> pd.DataFrame:
     x_path = PROCESSED_DIR / "X_train_v5.csv"
     y_path = PROCESSED_DIR / "y_train_v5.csv"
@@ -140,6 +169,8 @@ def load_train() -> pd.DataFrame:
         raise KeyError("RevLineCr is required to encode RevLine_Flag.")
     df[REVOLVING] = encode_revolving(df["RevLineCr"])
     df[TARGET] = y.astype(int).to_numpy()
+    df, n_unrecorded = mask_unrecorded_urban_rural(df)
+    df.attrs["n_urban_rural_marked_missing"] = n_unrecorded
     print(
         f"  Loaded train: {df.shape}  default rate={float(df[TARGET].mean()):.6f}  "
         f"revolving flag missing={int(df[REVOLVING].isna().sum()):,}"
@@ -314,11 +345,16 @@ def build_scientific_dag(confounders: list[str]) -> nx.DiGraph:
       Log_GrAppv -> Guarantee_Ratio     (85% up to $150,000, 75% above)
       RevLine_Flag -> Guarantee_Ratio   (revolving lines carry 50%)
       LowDoc_Binary -> Guarantee_Ratio  (LowDoc cap)
-    Approval_Year also points to the three program variables, because the
-    mix of programs and loan sizes changed over the sample period.
-    Edges among borrower characteristics follow v4:
-      NoEmp, NAICS_Sector_Points, NewExist_Clean -> Log_GrAppv
-      UrbanRural -> NAICS_Sector_Points
+    Approval_Year points to loan size, revolving status, LowDoc, and sector
+    mix, because those shares changed over the sample period.
+    Borrower and program edges:
+      NoEmp, NAICS_Sector_Points, NewExist_Clean, RevLine_Flag -> Log_GrAppv
+      NewExist_Clean -> RevLine_Flag, LowDoc_Binary
+      UrbanRural -> LowDoc_Binary
+      RevLine_Flag -> LowDoc_Binary
+    UrbanRural does not point to NAICS_Sector_Points. After pre-2000 code 0
+    is treated as missing, sector scores are essentially the same for urban
+    and rural loans.
     Guarantee_Ratio -> MIS_Status is the effect under study.
     """
     g = nx.DiGraph()
@@ -329,14 +365,18 @@ def build_scientific_dag(confounders: list[str]) -> nx.DiGraph:
         g.add_edge(x, TARGET)
     g.add_edge(TREATMENT, TARGET)
     if YEAR in g:
-        for dst in ("Log_GrAppv", REVOLVING, LOWDOC):
+        for dst in ("Log_GrAppv", REVOLVING, LOWDOC, "NAICS_Sector_Points"):
             if dst in g:
                 g.add_edge(YEAR, dst)
     inter_edges = [
         ("NoEmp", "Log_GrAppv"),
         ("NAICS_Sector_Points", "Log_GrAppv"),
         ("NewExist_Clean", "Log_GrAppv"),
-        ("UrbanRural", "NAICS_Sector_Points"),
+        (REVOLVING, "Log_GrAppv"),
+        ("NewExist_Clean", REVOLVING),
+        ("NewExist_Clean", LOWDOC),
+        ("UrbanRural", LOWDOC),
+        (REVOLVING, LOWDOC),
     ]
     for src, dst in inter_edges:
         if src not in g or dst not in g:
@@ -344,9 +384,9 @@ def build_scientific_dag(confounders: list[str]) -> nx.DiGraph:
         g.add_edge(src, dst)
     if not nx.is_directed_acyclic_graph(g):
         raise RuntimeError("Proposed graph is not a DAG.")
-    # 9 adjustment variables x 2 edges, treatment -> outcome, 3 year -> program
-    # edges, 4 edges among borrower characteristics.
-    expected_nodes, expected_edges = 11, 26
+    # 9 adjustment variables x 2 edges, treatment -> outcome, 4 year edges,
+    # 8 edges among borrower, program and loan-size variables.
+    expected_nodes, expected_edges = 11, 31
     if g.number_of_nodes() != expected_nodes or g.number_of_edges() != expected_edges:
         raise RuntimeError(
             f"v5 DAG expected {expected_nodes} nodes and {expected_edges} edges; "
@@ -400,10 +440,15 @@ DAG_INTER_EDGES = {
     ("NoEmp", "Log_GrAppv"),
     ("NAICS_Sector_Points", "Log_GrAppv"),
     ("NewExist_Clean", "Log_GrAppv"),
-    ("UrbanRural", "NAICS_Sector_Points"),
+    (REVOLVING, "Log_GrAppv"),
+    ("NewExist_Clean", REVOLVING),
+    ("NewExist_Clean", LOWDOC),
+    ("UrbanRural", LOWDOC),
+    (REVOLVING, LOWDOC),
     (YEAR, "Log_GrAppv"),
     (YEAR, REVOLVING),
     (YEAR, LOWDOC),
+    (YEAR, "NAICS_Sector_Points"),
 }
 # Positive rad bends an edge to the right of its direction of travel.
 DAG_EDGE_RAD = {
@@ -412,6 +457,11 @@ DAG_EDGE_RAD = {
     (REVOLVING, TREATMENT): -0.2,
     (LOWDOC, TREATMENT): -0.25,
     (YEAR, TARGET): 0.35,
+    (YEAR, "NAICS_Sector_Points"): -0.2,
+    ("UrbanRural", LOWDOC): 0.45,
+    ("NewExist_Clean", LOWDOC): 0.25,
+    ("NewExist_Clean", REVOLVING): -0.2,
+    (REVOLVING, "Log_GrAppv"): -0.15,
 }
 
 
@@ -509,15 +559,31 @@ def graph_to_gml(graph: nx.DiGraph) -> str:
     return "\n".join(nx.generate_gml(graph))
 
 
-def identification_graph(treatment: str, common_causes: list[str]) -> nx.DiGraph:
-    """Backdoor graph: every listed common cause points at treatment and outcome."""
-    g = nx.DiGraph()
-    g.add_nodes_from(common_causes + [treatment, TARGET])
-    for x in common_causes:
-        g.add_edge(x, treatment)
-        g.add_edge(x, TARGET)
-    g.add_edge(treatment, TARGET)
-    return g
+def backdoor_variables(estimand) -> list[str]:
+    """Adjustment variables DoWhy identified from the graph."""
+    getter = getattr(estimand, "get_backdoor_variables", None)
+    found = getter() if callable(getter) else None
+    if not found:
+        found = getattr(estimand, "backdoor_variables", None)
+    if not found and isinstance(getattr(estimand, "estimands", None), dict):
+        backdoor = estimand.estimands.get("backdoor") or {}
+        if isinstance(backdoor, dict):
+            found = backdoor.get("backdoor_variables")
+    if not found:
+        raise RuntimeError("DoWhy did not return a backdoor adjustment set.")
+    return [str(v) for v in found]
+
+
+def require_adjustment_set(estimand, expected: list[str]) -> list[str]:
+    """Keep the estimate on the nine DAG confounders, or stop."""
+    found = backdoor_variables(estimand)
+    if set(found) != set(expected):
+        raise RuntimeError(
+            "The tested DAG identified a different adjustment set. "
+            f"Expected {sorted(expected)}; DoWhy returned {sorted(found)}."
+        )
+    print("  Backdoor adjustment set from the tested DAG: " + ", ".join(expected))
+    return list(expected)
 
 
 def tune_nuisance_lgbm(X: pd.DataFrame, y: pd.Series) -> dict:
@@ -684,21 +750,29 @@ def ate_confidence_interval(
     return [float(np.ravel(lo)[0]), float(np.ravel(hi)[0])]
 
 
-def estimate_dml(df: pd.DataFrame, treatment: str, common_causes: list[str]) -> dict:
+def estimate_dml(
+    df: pd.DataFrame,
+    treatment: str,
+    common_causes: list[str],
+    graph: nx.DiGraph,
+) -> dict:
     print(f"\n  --- DML  treatment={treatment}  outcome={TARGET} ---")
-    g = identification_graph(treatment, common_causes)
-    gml = graph_to_gml(g)
-    confounders = list(common_causes)
+    print(
+        f"  Identification graph: tested scientific DAG, "
+        f"{graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges"
+    )
+    gml = graph_to_gml(graph)
     model = CausalModel(
         data=df,
         treatment=treatment,
         outcome=TARGET,
         graph=gml,
-        effect_modifiers=confounders,
+        effect_modifiers=list(common_causes),
     )
     print("  Identifying via backdoor criterion ...")
     estimand = model.identify_effect(proceed_when_unidentifiable=True)
     print(estimand)
+    confounders = require_adjustment_set(estimand, list(common_causes))
 
     print("  Estimating ATE with backdoor.econml.dml.LinearDML ...")
     estimate = model.estimate_effect(
@@ -726,7 +800,8 @@ def estimate_dml(df: pd.DataFrame, treatment: str, common_causes: list[str]) -> 
     return {
         "treatment": treatment,
         "outcome": TARGET,
-        "common_causes": common_causes,
+        "common_causes": confounders,
+        "identification_graph": "scientific DAG tested in Phase 1",
         "ate": ate,
         "ci95": ci,
         "ci95_source": "EconML LinearDML.ate_interval (mean CATE over the training rows)",
@@ -853,7 +928,7 @@ def main(argv: list[str] | None = None) -> int:
     gcm_df = gcm_sample(df, GCM_N)
     print(
         f"  GCM sample n={len(gcm_df):,}  default rate={float(gcm_df[TARGET].mean()):.4f}  "
-        f"(seed={GCM_SEED}; the DAG was fixed from program rules before this test)"
+        f"(seed={GCM_SEED}; revised DAG, sample drawn after the first v5 test)"
     )
     graph = build_scientific_dag(confounders)
     print(f"  Treatment node: {TREATMENT} (continuous)")
@@ -908,8 +983,9 @@ def main(argv: list[str] | None = None) -> int:
         print("PHASE 2  Double Machine Learning (LinearDML) on full training complete cases")
         print("=" * 78)
         print(
-            "  Identification note: Guarantee_Ratio is the treatment. The backdoor set is "
-            "the nine adjustment variables, including Approval_Year, RevLine_Flag and "
+            "  Identification note: Guarantee_Ratio is the treatment. The effect is "
+            "identified on the same scientific DAG tested in Phase 1. The backdoor set "
+            "is the nine adjustment variables, including Approval_Year, RevLine_Flag and "
             "LowDoc_Binary. Term is not used. The treatment is continuous, and the effect "
             "is reported per unit of guarantee share (1.0 = the whole loan). Adjustment "
             "variables are also effect_modifiers, so LinearDML estimates HTE (CATE)."
@@ -919,6 +995,7 @@ def main(argv: list[str] | None = None) -> int:
             df,
             treatment=TREATMENT,
             common_causes=confounders,
+            graph=graph,
         )
 
         # ------------------------------------------------------------------
@@ -960,9 +1037,14 @@ def main(argv: list[str] | None = None) -> int:
         "confounders_requested": CONFOUNDERS,
         "confounders_used": confounders,
         "n_complete_case_train": int(len(df)),
+        "n_urban_rural_marked_missing": int(df_raw.attrs.get("n_urban_rural_marked_missing", 0)),
+        "urban_rural_rule": (
+            "UrbanRural code 0 on a loan approved before 2000 is missing; "
+            "code 0 from 2000 onward is kept"
+        ),
         "n_gcm_sample": int(len(gcm_df)),
         "gcm_sample": {
-            "role": "single test sample; DAG fixed before the test",
+            "role": "confirmation sample for the revised DAG",
             "seed": GCM_SEED,
         },
         "nuisance_lgbm_params": dict(_TUNED_NUISANCE or {}),
