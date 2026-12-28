@@ -22,6 +22,9 @@ Changes from v4:
     scores the recorded UrbanRural value.
   - LinearDML identifies the guarantee effect on the same scientific DAG
     tested by causal_inference_v5.py.
+  - The policy report saves the average change in default probability on the
+    loans whose guarantee was raised, for both the naive re-score and the
+    causal CATE.
   - The same OOT probability correction, cross-fitted in 2 parts, is kept.
   - The uplift bootstrap redraws the LinearDML CATE coefficients and resamples
     loans. It is reported at each horizon.
@@ -548,6 +551,31 @@ def portfolio_from_proba(p, principal, horizon_years, guar) -> tuple[np.ndarray,
     return approved, ev
 
 
+def delta_p_summary(delta_p: np.ndarray) -> dict:
+    """Average and spread of a probability change on the intervened loans."""
+    values = np.asarray(delta_p, dtype=float)
+    return {
+        "mean": float(np.mean(values)),
+        "median": float(np.median(values)),
+        "p05": float(np.percentile(values, 5)),
+        "p95": float(np.percentile(values, 95)),
+        "min": float(np.min(values)),
+        "max": float(np.max(values)),
+        "n_increasing_default_probability": int((values > 0).sum()),
+        "n_decreasing_default_probability": int((values < 0).sum()),
+    }
+
+
+def print_delta_p(label: str, summary: dict) -> None:
+    print(
+        f"  {label}: mean={summary['mean']:.6f}  "
+        f"median={summary['median']:.6f}  "
+        f"5th-95th pct=[{summary['p05']:.6f}, {summary['p95']:.6f}]  "
+        f"n_down={summary['n_decreasing_default_probability']:,}  "
+        f"n_up={summary['n_increasing_default_probability']:,}"
+    )
+
+
 def guarantee_for_policy(guar0: np.ndarray, guar_raised: np.ndarray, intervened: np.ndarray) -> np.ndarray:
     out = np.asarray(guar0, dtype=float).copy()
     out[intervened] = guar_raised[intervened]
@@ -920,6 +948,10 @@ def main() -> int:
     p_naive = apply_recalibration(
         clip_p(champion.predict_proba(X_oot_naive_p)[:, 1]), fold_of, recal_maps
     )
+    naive_delta_p = None
+    if n_intervened:
+        naive_delta_p = delta_p_summary(p_naive[intervened] - p_base[intervened])
+        print_delta_p("Naive Delta-P on intervened loans", naive_delta_p)
 
     print("\n[6] Causal policy — LinearDML CATE as Delta-P on the intervened loans")
     phi = cate_model.features(W_oot[intervened]) if n_intervened else np.zeros((0, len(common_causes) + 1))
@@ -929,22 +961,13 @@ def main() -> int:
     if n_intervened:
         p_causal[intervened] = clip_p(p_base[intervened] + cate)
     cate_diagnostics = None
+    causal_delta_p = None
     if n_intervened:
-        cate_diagnostics = {
-            "mean": float(np.mean(cate)),
-            "median": float(np.median(cate)),
-            "p05": float(np.percentile(cate, 5)),
-            "p95": float(np.percentile(cate, 95)),
-            "min": float(np.min(cate)),
-            "max": float(np.max(cate)),
-            "n_increasing_default_probability": int((cate > 0).sum()),
-            "mean_effect_per_unit_guarantee": float(np.mean(cate_unit)),
-        }
-        print(
-            f"  CATE (Delta-P for the actual guarantee increase): mean={cate_diagnostics['mean']:.6f}  "
-            f"median={cate_diagnostics['median']:.6f}  "
-            f"5th-95th pct=[{cate_diagnostics['p05']:.6f}, {cate_diagnostics['p95']:.6f}]"
-        )
+        cate_diagnostics = delta_p_summary(cate)
+        cate_diagnostics["mean_effect_per_unit_guarantee"] = float(np.mean(cate_unit))
+        causal_delta_p = delta_p_summary(p_causal[intervened] - p_base[intervened])
+        print_delta_p("Causal CATE Delta-P on intervened loans", cate_diagnostics)
+        print_delta_p("Causal realized Delta-P after clipping", causal_delta_p)
 
     print("\n[7] NPV at fixed horizons of 5, 7 and 10 years")
     by_horizon = {}
@@ -1085,6 +1108,9 @@ def main() -> int:
             "n_skipped_guarantee_cannot_rise": n_cannot_raise,
             "mean_actual_increase": float(delta[intervened].mean()) if n_intervened else None,
             "cate_delta_p": cate_diagnostics,
+            "naive_delta_p": naive_delta_p,
+            "causal_realized_delta_p": causal_delta_p,
+            "delta_p_sample": "baseline-rejected OOT loans whose guarantee was raised",
         },
         "n_approved_baseline": int(appr_base.sum()),
         "n_approved_naive": int(appr_naive.sum()),
