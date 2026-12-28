@@ -25,6 +25,9 @@ Changes from v4:
   - The policy report saves the average change in default probability on the
     loans whose guarantee was raised, for both the naive re-score and the
     causal CATE.
+  - The same fitted LinearDML model is scored on every out-of-time loan with
+    a complete adjustment set. The report gives the average effect for all
+    those loans, for baseline approvals, and for baseline rejects.
   - The same OOT probability correction, cross-fitted in 2 parts, is kept.
   - The uplift bootstrap redraws the LinearDML CATE coefficients and resamples
     loans. It is reported at each horizon.
@@ -566,6 +569,31 @@ def delta_p_summary(delta_p: np.ndarray) -> dict:
     }
 
 
+def cate_group_summary(unit_effect: np.ndarray, training_ate: float) -> dict:
+    """Average LinearDML effect per unit of guarantee share."""
+    values = np.asarray(unit_effect, dtype=float)
+    if len(values) == 0:
+        return {
+            "n": 0,
+            "mean_effect_per_unit_guarantee": None,
+            "median_effect_per_unit_guarantee": None,
+            "p05": None,
+            "p95": None,
+            "difference_from_training_ate": None,
+            "mean_effect_for_0_10_increase": None,
+        }
+    mean = float(np.mean(values))
+    return {
+        "n": int(len(values)),
+        "mean_effect_per_unit_guarantee": mean,
+        "median_effect_per_unit_guarantee": float(np.median(values)),
+        "p05": float(np.percentile(values, 5)),
+        "p95": float(np.percentile(values, 95)),
+        "difference_from_training_ate": mean - training_ate,
+        "mean_effect_for_0_10_increase": mean * GUARANTEE_DELTA,
+    }
+
+
 def print_delta_p(label: str, summary: dict) -> None:
     print(
         f"  {label}: mean={summary['mean']:.6f}  "
@@ -969,6 +997,43 @@ def main() -> int:
         print_delta_p("Causal CATE Delta-P on intervened loans", cate_diagnostics)
         print_delta_p("Causal realized Delta-P after clipping", causal_delta_p)
 
+    print("\n[6b] Training LinearDML effect on the whole OOT book")
+    print(
+        "  Same fitted model. Effect is per unit of guarantee share, "
+        f"on the scale of the training ATE {float(estimate.value):.6f}."
+    )
+    training_ate = float(estimate.value)
+    unit_effect = np.full(len(W_oot), np.nan, dtype=float)
+    if int(has_modifiers.sum()):
+        unit_effect[has_modifiers] = cate_model.features(W_oot[has_modifiers]) @ cate_model.coef
+    approved_complete = (~targeted) & has_modifiers
+    rejected_complete = targeted & has_modifiers
+    oot_cate = {
+        "scale": "change in default probability per unit of Guarantee_Ratio",
+        "model": "LinearDML fitted on the training complete cases; OOT outcomes are not used",
+        "training_ate": training_ate,
+        "n_oot": int(len(W_oot)),
+        "n_missing_effect_modifier": int((~has_modifiers).sum()),
+        "all_complete": cate_group_summary(unit_effect[has_modifiers], training_ate),
+        "baseline_approved": cate_group_summary(unit_effect[approved_complete], training_ate),
+        "baseline_rejected": cate_group_summary(unit_effect[rejected_complete], training_ate),
+    }
+    for label, key in (
+        ("all complete OOT loans", "all_complete"),
+        ("baseline approved", "baseline_approved"),
+        ("baseline rejected", "baseline_rejected"),
+    ):
+        group = oot_cate[key]
+        if group["n"] == 0:
+            print(f"  {label}: n=0")
+            continue
+        print(
+            f"  {label}: n={group['n']:,}  "
+            f"mean={group['mean_effect_per_unit_guarantee']:.6f}  "
+            f"minus training ATE={group['difference_from_training_ate']:+.6f}  "
+            f"mean for +{GUARANTEE_DELTA:g}={group['mean_effect_for_0_10_increase']:+.6f}"
+        )
+
     print("\n[7] NPV at fixed horizons of 5, 7 and 10 years")
     by_horizon = {}
     baseline_by_h = []
@@ -1117,6 +1182,7 @@ def main() -> int:
         "n_approved_causal": int(appr_causal.sum()),
         "linear_dml_ate": float(estimate.value),
         "linear_dml_ate_scale": "change in default probability per unit of Guarantee_Ratio",
+        "oot_cate_transport": oot_cate,
         "probability_correction": {
             "method": "isotonic regression of the OOT outcome on the champion's probability",
             "n_parts": RECALIBRATION_FOLDS,
